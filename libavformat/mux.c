@@ -30,6 +30,8 @@
 #include "libavutil/avstring.h"
 #include "libavutil/internal.h"
 #include "libavutil/mathematics.h"
+#include "movenc.h"
+#include "avio_internal.h"
 
 /**
  * @file
@@ -740,6 +742,39 @@ static int write_packet(AVFormatContext *s, AVPacket *pkt)
     if (ret >= 0)
         s->streams[pkt->stream_index]->nb_frames++;
 
+    MOVMuxContext *mov = s->priv_data;
+    if (mov->flags & FF_MOV_FLAG_FLUSH_MOOV_KEYFRAME && mov->reserved_moov_size > 0 && pkt->flags & AV_PKT_FLAG_KEY && (pkt->stream_index == mov->flush_moov_stream_id)) {
+        AVIOContext *pb = s->pb;
+
+        int64_t mdat_pos = avio_tell(pb);
+        /* Write size of mdat tag */
+        if (mov->mdat_size + 8 <= UINT32_MAX) {
+            avio_seek(pb, mov->mdat_pos, SEEK_SET);
+            avio_wb32(pb, mov->mdat_size + 8);
+        } else {
+            /* overwrite 'wide' placeholder atom */
+            avio_seek(pb, mov->mdat_pos - 8, SEEK_SET);
+            /* special value: real atom size will be 64 bit value after
+            * tag field */
+            avio_wb32(pb, 1);
+            ffio_wfourcc(pb, "mdat");
+            avio_wb64(pb, mov->mdat_size + 16);
+        }
+
+        avio_seek(pb, mov->reserved_header_pos, SEEK_SET);
+        int64_t moov_size = mov_write_moov_tag(pb, mov, s);
+        int64_t align = (moov_size + 4095) & ~4095; // align 4k
+        int64_t remain_size = align - moov_size;
+        if (remain_size < 8) {
+            remain_size += 4096;
+        }
+        avio_wb32(pb, remain_size);
+        ffio_wfourcc(pb, "free");
+        ffio_fill(pb, 0, remain_size - 8);
+
+        flush_if_needed(s);
+        avio_seek(pb, mdat_pos, SEEK_SET);
+    }
     return ret;
 }
 

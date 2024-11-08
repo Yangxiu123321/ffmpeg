@@ -107,6 +107,8 @@ static const AVOption options[] = {
     { "wallclock", NULL, 0, AV_OPT_TYPE_CONST, {.i64 = MOV_PRFT_SRC_WALLCLOCK}, 0, 0, AV_OPT_FLAG_ENCODING_PARAM, "prft"},
     { "pts", NULL, 0, AV_OPT_TYPE_CONST, {.i64 = MOV_PRFT_SRC_PTS}, 0, 0, AV_OPT_FLAG_ENCODING_PARAM, "prft"},
     { "empty_hdlr_name", "write zero-length name string in hdlr atoms within mdia and minf atoms", offsetof(MOVMuxContext, empty_hdlr_name), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, AV_OPT_FLAG_ENCODING_PARAM},
+    { "flush_moov", "Flush moov every keyframe, moov_size need to be set", 0, AV_OPT_TYPE_CONST, {.i64 = FF_MOV_FLAG_FLUSH_MOOV_KEYFRAME}, INT_MIN, INT_MAX, AV_OPT_FLAG_ENCODING_PARAM, "movflags" },
+    { "flush_moov_stream", "video track", offsetof(MOVMuxContext, flush_moov_stream_id), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, AV_OPT_FLAG_ENCODING_PARAM, 0 },
     { NULL },
 };
 
@@ -3970,15 +3972,22 @@ static int mov_write_uuidusmt_tag(AVIOContext *pb, AVFormatContext *s)
     return 0;
 }
 
-static void build_chunks(MOVTrack *trk)
+static void build_chunks(MOVMuxContext *mov, MOVTrack *trk)
 {
     int i;
     MOVIentry *chunk = &trk->cluster[0];
     uint64_t chunkSize = chunk->size;
     chunk->chunkNum = 1;
-    if (trk->chunkCount)
-        return;
+    if (!(mov->flags & FF_MOV_FLAG_FLUSH_MOOV_KEYFRAME)) {
+        if (trk->chunkCount) {
+            return;
+        }
+    }
+
     trk->chunkCount = 1;
+    if ((mov->flags & FF_MOV_FLAG_FLUSH_MOOV_KEYFRAME) && trk->par->codec_type == AVMEDIA_TYPE_VIDEO) {
+        chunk->samples_in_chunk = 1;
+    }
     for (i = 1; i<trk->entry; i++){
         if (chunk->pos + chunkSize == trk->cluster[i].pos &&
             chunkSize + trk->cluster[i].size < (1<<20)){
@@ -3987,6 +3996,9 @@ static void build_chunks(MOVTrack *trk)
         } else {
             trk->cluster[i].chunkNum = chunk->chunkNum+1;
             chunk=&trk->cluster[i];
+            if ((mov->flags & FF_MOV_FLAG_FLUSH_MOOV_KEYFRAME) && trk->par->codec_type == AVMEDIA_TYPE_VIDEO) {
+                chunk->samples_in_chunk = 1;
+            }
             chunkSize = chunk->size;
             trk->chunkCount++;
         }
@@ -4027,8 +4039,14 @@ static int mov_setup_track_ids(MOVMuxContext *mov, AVFormatContext *s)
         }
     } else {
         for (i = 0; i < mov->nb_streams; i++) {
-            if (mov->tracks[i].entry <= 0 && !(mov->flags & FF_MOV_FLAG_FRAGMENT))
-                continue;
+
+            if (mov->flags & FF_MOV_FLAG_FLUSH_MOOV_KEYFRAME) {
+                if (mov->tracks[i].entry < 0 && !(mov->flags & FF_MOV_FLAG_FRAGMENT))
+                    continue;
+            } else {
+                if (mov->tracks[i].entry <= 0 && !(mov->flags & FF_MOV_FLAG_FRAGMENT))
+                    continue;
+            }
 
             mov->tracks[i].track_id = i + 1;
         }
@@ -4039,7 +4057,7 @@ static int mov_setup_track_ids(MOVMuxContext *mov, AVFormatContext *s)
     return 0;
 }
 
-static int mov_write_moov_tag(AVIOContext *pb, MOVMuxContext *mov,
+int mov_write_moov_tag(AVIOContext *pb, MOVMuxContext *mov,
                               AVFormatContext *s)
 {
     int i;
@@ -4056,7 +4074,7 @@ static int mov_write_moov_tag(AVIOContext *pb, MOVMuxContext *mov,
         mov->tracks[i].time     = mov->time;
 
         if (mov->tracks[i].entry)
-            build_chunks(&mov->tracks[i]);
+            build_chunks(mov, &mov->tracks[i]);
     }
 
     if (mov->chapter_track)
@@ -4845,8 +4863,10 @@ done_mfra:
 
 static int mov_write_mdat_tag(AVIOContext *pb, MOVMuxContext *mov)
 {
-    avio_wb32(pb, 8);    // placeholder for extended size field (64 bit)
-    ffio_wfourcc(pb, mov->mode == MODE_MOV ? "wide" : "free");
+    if (!(mov->flags & FF_MOV_FLAG_FLUSH_MOOV_KEYFRAME)) {
+        avio_wb32(pb, 8);    // placeholder for extended size field (64 bit)
+        ffio_wfourcc(pb, mov->mode == MODE_MOV ? "wide" : "free");
+    }
 
     mov->mdat_pos = avio_tell(pb);
     avio_wb32(pb, 0); /* size placeholder*/
@@ -6701,6 +6721,15 @@ static int mov_write_header(AVFormatContext *s)
     if (!(mov->flags & FF_MOV_FLAG_DELAY_MOOV)) {
         if ((ret = mov_write_identification(pb, s)) < 0)
             return ret;
+    }
+
+    if (mov->flags & FF_MOV_FLAG_FLUSH_MOOV_KEYFRAME) {
+        int align_size = 4*1024;
+        int remain_align_size = align_size - avio_tell(pb);
+        avio_wb32(pb, remain_align_size);
+        ffio_wfourcc(pb, "free");
+        ffio_fill(pb, 0, remain_align_size - 8);
+        avio_seek(pb, align_size, SEEK_SET);
     }
 
     if (mov->reserved_moov_size){
